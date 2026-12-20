@@ -8,7 +8,7 @@ instance seeded from the Total Rewards workbook.
 | # | File | What it does |
 |---|------|--------------|
 | 1 | `01_tables.sql` | Creates the 14 tables the server queries. Re-runnable. |
-| 2 | `02_procedures.sql` | Creates the 12 stored procedures the server calls with `.execute(...)`. Uses `CREATE OR ALTER`, so re-running is safe. |
+| 2 | `02_procedures.sql` | Creates the stored procedures the server calls with `.execute(...)`. Uses `CREATE OR ALTER`, so re-running is safe. Existing databases must re-apply this file before a functional leader is limited to assigned jobs: notification and completed-job procedures now take an optional `@reviewer`. |
 | 3 | `03_seed_data.sql` | Inserts the job data. **Generated** — see below. Refuses to run if `dbo.jobs` already has rows. |
 | — | `99_reviewers.sample.sql` | Optional, and you must edit it first. Bootstraps `job_reviewers` so reviewers can be assigned in the UI. |
 

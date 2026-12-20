@@ -34,6 +34,11 @@ import jwt from "jsonwebtoken";
 import { decrypt, decryptEnvValues, encrypt, encryptEnvValues } from "./crypto";
 import { log } from "./logger";
 import { v4 as uuidv4 } from "uuid";
+import {
+  ASSIGNED_JOBS_ONLY,
+  denyUnassignedJob,
+  functionalLeaderScope,
+} from "./job-access";
 
 // Define your User type
 interface User {
@@ -326,6 +331,17 @@ export async function registerRoutes(app: Express): Promise<any> {
       try {
         log("Deleting essential function with ID:", req.params.id);
         const pool = await getPool();
+        const existing = await pool
+          .request()
+          .input("id", sql.Numeric, req.params.id)
+          .query(`SELECT job_id FROM dbo.[essential_functions] WHERE id = @id`);
+        const jobId = existing.recordset[0]?.job_id;
+        if (!existing.recordset[0]) {
+          return res
+            .status(404)
+            .json({ message: "Essential function not found" });
+        }
+        if (await denyUnassignedJob(req, res, { jobId })) return;
         const result = await pool
           .request()
           .input("id", sql.Numeric, req.params.id)
@@ -351,6 +367,8 @@ export async function registerRoutes(app: Express): Promise<any> {
     checkRole("functionalleader:hrleader"),
     async (req, res) => {
       try {
+        const jobCode = String(req.query.jobCode ?? "");
+        if (await denyUnassignedJob(req, res, { jobCode })) return;
         const pool = await getPool();
         const result = await pool
           .request()
@@ -449,6 +467,15 @@ export async function registerRoutes(app: Express): Promise<any> {
       } = req.query;
 
       try {
+        const scope = functionalLeaderScope(req.user);
+        if (scope === "") {
+          return res.json({ items: [], total: 0 });
+        }
+        const requestedReviewer =
+          typeof reviewer_id === "string" ? reviewer_id.trim() : "";
+        // A functional leader cannot widen this to someone else's assignments.
+        const reviewerFilter = scope ?? (requestedReviewer || null);
+
         const pool = await getPool();
 
         const result = await pool
@@ -460,11 +487,7 @@ export async function registerRoutes(app: Express): Promise<any> {
             job_family_id ? parseInt(job_family_id as string) : null
           )
           .input("status", sql.NVarChar(50), status)
-          .input(
-            "reviewer_id",
-            sql.VarChar,
-            reviewer_id ? parseInt(reviewer_id as string) : null
-          )
+          .input("reviewer_id", sql.NVarChar(255), reviewerFilter)
           .input("page", sql.Int, parseInt(page as string))
           .input("limit", sql.Int, parseInt(limit as string))
           .input("sortField", sql.NVarChar(50), sortField) // NEW
@@ -489,8 +512,15 @@ export async function registerRoutes(app: Express): Promise<any> {
     checkRole("functionalleader:hrleader"),
     async (req, res) => {
       try {
+        const scope = functionalLeaderScope(req.user);
+        if (scope === "") {
+          return res.status(403).json({ message: ASSIGNED_JOBS_ONLY });
+        }
         const pool = await getPool();
-        const result = await pool.request().query(`
+        const result = await pool
+          .request()
+          .input("reviewer", sql.NVarChar(255), scope)
+          .query(`
       SELECT 
         job_code, 
         jobs.job_title, 
@@ -513,6 +543,14 @@ export async function registerRoutes(app: Express): Promise<any> {
       FROM jobs
       LEFT JOIN job_families ON jobs.job_family_id = job_families.id
       WHERE jobs.is_active = 1
+        AND (
+          @reviewer IS NULL
+          OR EXISTS (
+            SELECT 1
+            FROM job_reviewers assigned WITH (NOLOCK)
+            WHERE assigned.job_id = jobs.id AND assigned.reviewer = @reviewer
+          )
+        )
     `);
 
         const jobs = result.recordset;
@@ -573,7 +611,27 @@ export async function registerRoutes(app: Express): Promise<any> {
     checkRole("functionalleader:hrleader"),
     async (req, res) => {
       try {
+        const scope = functionalLeaderScope(req.user);
+        if (scope === "") {
+          return res.json([]);
+        }
         const pool = await getPool();
+        if (scope) {
+          const assigned = await pool
+            .request()
+            .input("reviewer", sql.NVarChar(255), scope)
+            .query(`
+              SELECT DISTINCT jf.id, jf.job_family
+              FROM dbo.job_families jf WITH (NOLOCK)
+              INNER JOIN dbo.jobs j WITH (NOLOCK)
+                ON j.job_family_id = jf.id AND j.is_active = 1
+              INNER JOIN dbo.job_reviewers jr WITH (NOLOCK)
+                ON jr.job_id = j.id AND jr.reviewer = @reviewer
+              WHERE jf.is_active = 1
+              ORDER BY jf.job_family ASC
+            `);
+          return res.json(assigned.recordset);
+        }
         const result = await pool.request().execute("sp_GetAllJobFamilies");
         res.json(result.recordset);
       } catch (err) {
@@ -664,6 +722,9 @@ export async function registerRoutes(app: Express): Promise<any> {
     checkRole("functionalleader:hrleader"),
     async (req, res) => {
       try {
+        if (await denyUnassignedJob(req, res, { jobCode: req.params.jobCode })) {
+          return;
+        }
         const pool = await getPool();
 
         const result = await pool
@@ -816,6 +877,7 @@ export async function registerRoutes(app: Express): Promise<any> {
         if (!reviewer) {
           return res.status(400).json({ message: "Reviewer is required" });
         }
+        if (await denyUnassignedJob(req, res, { jobId })) return;
         const pool = await getPool();
 
         const allReviewers = await pool.query(
@@ -986,10 +1048,11 @@ async function deleteMissingUserComments(
     checkRole("functionalleader"),
     async (req, res) => {
       try {
+        const { jobId, jobCode } = req.body;
+        if (await denyUnassignedJob(req, res, { jobId, jobCode })) return;
         const pool = await getPool();
         const transaction = new sql.Transaction(pool);
         try {
-          const { jobId, jobCode } = req.body;
           const message = `Job ${jobCode} Needs Your Approval`;
           await transaction.begin();
           await new sql.Request(transaction)
@@ -1032,10 +1095,11 @@ async function deleteMissingUserComments(
     checkRole("functionalleader"),
     async (req, res) => {
       try {
+        const { jobId, jobCode, name } = req.body;
+        if (await denyUnassignedJob(req, res, { jobId, jobCode })) return;
         const pool = await getPool();
         const transaction = new sql.Transaction(pool);
         try {
-          const { jobId, jobCode, name } = req.body;
           const message = `Job ${jobCode} Accepted As Is`;
           await transaction.begin();
           await new sql.Request(transaction)
@@ -1280,12 +1344,17 @@ async function deleteMissingUserComments(
     checkRole("functionalleader:hrleader"),
     async (req: Request, res: Response) => {
       try {
+        const scope = functionalLeaderScope(req.user);
+        if (scope === "") {
+          return res.status(403).json({ message: ASSIGNED_JOBS_ONLY });
+        }
         const pool = await getPool();
         const user = req?.user;
         const isHRLeader = user?.group?.split(":")?.includes("hrleader");
         const result = await pool
           .request()
-          .input("isHrLeader", sql.Bit, isHRLeader).query(`
+          .input("isHrLeader", sql.Bit, isHRLeader)
+          .input("reviewer", sql.NVarChar(255), scope).query(`
         SELECT *
         FROM (
           SELECT 
@@ -1302,6 +1371,14 @@ async function deleteMissingUserComments(
           JOIN jobs j ON j.id = n.job_id
           LEFT JOIN job_families jf ON jf.id = j.job_family_id 
           WHERE j.is_active = 1
+            AND (
+              @reviewer IS NULL
+              OR EXISTS (
+                SELECT 1
+                FROM job_reviewers jr
+                WHERE jr.job_id = j.id AND jr.reviewer = @reviewer
+              )
+            )
         ) T
         WHERE (
           @isHrLeader = 1
@@ -1508,10 +1585,15 @@ async function deleteMissingUserComments(
         const { search, role, status, sortBy, sortOrder } = req.query;
         // const isHRLeader = req.query.isHRLeader === "true" ? true : false;
         const isHRLeader = req?.user?.group?.split(":")?.includes("hrleader");
+        const scope = functionalLeaderScope(req.user);
+        if (scope === "") {
+          return res.json([]);
+        }
         const pool = await getPool();
         const result = await pool
           .request()
           .input("isHRLeader", sql.Bit, isHRLeader)
+          .input("reviewer", sql.NVarChar(255), scope)
           .execute("sp_GetAllNotifications");
 
         res.json(convertKeysToCamelCaseWithISO(result.recordset));
@@ -1543,8 +1625,15 @@ async function deleteMissingUserComments(
     checkRole("hrleader:functionalleader"),
     async (req, res) => {
       try {
+        const scope = functionalLeaderScope(req.user);
+        if (scope === "") {
+          return res.status(403).json({ message: ASSIGNED_JOBS_ONLY });
+        }
         const pool = await getPool();
-        const result = await pool.request().execute("dbo.sp_GetCompletedJobs");
+        const result = await pool
+          .request()
+          .input("reviewer", sql.NVarChar(255), scope)
+          .execute("dbo.sp_GetCompletedJobs");
         const jobs = result.recordset;
         // Format data
         const formattedJobs = jobs.map((job) => ({

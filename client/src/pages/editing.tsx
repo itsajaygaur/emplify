@@ -193,9 +193,15 @@ export default function Editing() {
     enabled: !!jobCode,
   });
 
-  const { data, isPending: isJobDescriptionDataPending } = useQuery({
-    queryFn: () =>
-      fetchWithCredentials(`/api/job-description/${jobCode}`).then((res) => res.json()),
+  const { data, isPending: isJobDescriptionDataPending, isError, error } = useQuery({
+    queryFn: async () => {
+      const res = await fetchWithCredentials(`/api/job-description/${jobCode}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || "Failed to load this job");
+      }
+      return res.json();
+    },
     queryKey: ["job-description", jobCode],
     enabled: !!jobCode,
   });
@@ -1178,6 +1184,24 @@ const acceptChangesMutation = useMutation({
   };
 
   if(isJobDescriptionDataPending) return <FullScreenLoader />
+
+  if (isError) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex">
+        <Sidebar />
+        <main className="flex-1 p-8">
+          <p className="text-gray-700 mb-4">
+            {error instanceof Error
+              ? error.message
+              : "You can only access jobs assigned to you."}
+          </p>
+          <Button variant="outline" onClick={() => setLocation("/jobs")}>
+            Back to jobs
+          </Button>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 flex">

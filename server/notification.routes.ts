@@ -3,6 +3,11 @@ import { getPool } from "./dbSql";
 import sql, { IRecordSet } from "mssql";
 import { convertKeysToCamelCase } from "./helper";
 import { log } from "./logger";
+import {
+  ASSIGNED_JOBS_ONLY,
+  functionalLeaderScope,
+  isJobAssignedTo,
+} from "./job-access";
 
 const app = Router();
 
@@ -15,6 +20,15 @@ app.get("/GetNotifications", async (req: Request, res: Response) => {
     const page = req.query.page ? parseInt(req.query.page as string) : 1;
     // const isHRLeader = req.query.isHRLeader === "true" ? true : false;
     const isHRLeader = req.user?.group?.split(':')?.includes('hrleader')
+    const scope = functionalLeaderScope(req.user);
+    if (scope === "") {
+      return res.json({
+        notifications: [],
+        currentPage: 1,
+        total: 0,
+        totalPages: 0,
+      });
+    }
     // Create a new request from the pool
     const request = pool.request();
 
@@ -26,6 +40,7 @@ app.get("/GetNotifications", async (req: Request, res: Response) => {
     // request.input("user_id", sql.Int, userId == "-1" ? null : userId);
     request.input("JobType", sql.VarChar, jobType);
     request.input("isHRLeader", sql.Bit, isHRLeader);
+    request.input("reviewer", sql.NVarChar(255), scope);
     const result = await request.execute("dbo.[sp_GetUserNotifications]");
     const recordsets = result.recordsets;
 
@@ -60,12 +75,26 @@ app.post("/UpdateStatus", async (req, res) => {
       return res.status(400).json({ message: "Notification id and action are required" });
     }
 
+    const scope = functionalLeaderScope(req.user);
+    if (scope === "") {
+      return res.status(403).json({ message: ASSIGNED_JOBS_ONLY });
+    }
+    const normalizedAction = String(action || "update").toLowerCase();
+    if (
+      scope !== null &&
+      normalizedAction !== "bulk" &&
+      !(await isJobAssignedTo(scope, { notificationId: Number(id) }))
+    ) {
+      return res.status(403).json({ message: ASSIGNED_JOBS_ONLY });
+    }
+
     const pool = await getPool();
     const request = pool.request();
     request.input("notification_id", sql.Int, id);
     // Ensure status is sent as bit (0 or 1)
     request.input("status", sql.Bit, status ? 1 : 0);
     request.input("action", sql.VarChar, action || "update");
+    request.input("reviewer", sql.NVarChar(255), scope);
 
     await request.execute("dbo.[sp_UpdateNotificationStatus]");
 

@@ -430,12 +430,16 @@ GO
 
    Visibility mirrors /api/export-notifications: HR leaders see everything,
    everyone else does not see jobs still sitting with HR.
+
+   @reviewer, when set, is a functional leader's display name. Only
+   notifications for jobs assigned to that name in job_reviewers are returned.
    ------------------------------------------------------------------------- */
 CREATE OR ALTER PROCEDURE dbo.sp_GetUserNotifications
     @limit      INT           = 10,
     @page       INT           = 1,
     @JobType    NVARCHAR(150) = NULL,
-    @isHRLeader BIT           = 0
+    @isHRLeader BIT           = 0,
+    @reviewer   NVARCHAR(255) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -444,6 +448,7 @@ BEGIN
     SET @limit = CASE WHEN ISNULL(@limit, 10) < 1 THEN 10 ELSE @limit END;
     SET @JobType = NULLIF(LTRIM(RTRIM(ISNULL(@JobType, ''))), '');
     SET @isHRLeader = ISNULL(@isHRLeader, 0);
+    SET @reviewer = NULLIF(LTRIM(RTRIM(ISNULL(@reviewer, ''))), '');
 
     WITH visible AS
     (
@@ -463,6 +468,14 @@ BEGIN
         LEFT JOIN dbo.job_families jf WITH (NOLOCK) ON jf.id = j.job_family_id
         WHERE (@isHRLeader = 1 OR ISNULL(n.status, '') <> 'Submitted to HR')
           AND (@JobType IS NULL OR jf.job_family = @JobType)
+          AND (
+            @reviewer IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM dbo.job_reviewers jr WITH (NOLOCK)
+              WHERE jr.job_id = j.id AND jr.reviewer = @reviewer
+            )
+          )
     )
     SELECT id, title, message, type, category, priority, is_read, status, created_at, job_type
     FROM visible
@@ -474,7 +487,15 @@ BEGIN
     JOIN dbo.jobs j WITH (NOLOCK) ON j.id = n.job_id AND j.is_active = 1
     LEFT JOIN dbo.job_families jf WITH (NOLOCK) ON jf.id = j.job_family_id
     WHERE (@isHRLeader = 1 OR ISNULL(n.status, '') <> 'Submitted to HR')
-      AND (@JobType IS NULL OR jf.job_family = @JobType);
+      AND (@JobType IS NULL OR jf.job_family = @JobType)
+      AND (
+        @reviewer IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM dbo.job_reviewers jr WITH (NOLOCK)
+          WHERE jr.job_id = j.id AND jr.reviewer = @reviewer
+        )
+      );
 END
 GO
 
@@ -483,12 +504,14 @@ GO
    Unpaged variant of the above.
    ------------------------------------------------------------------------- */
 CREATE OR ALTER PROCEDURE dbo.sp_GetAllNotifications
-    @isHRLeader BIT = 0
+    @isHRLeader BIT = 0,
+    @reviewer   NVARCHAR(255) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
 
     SET @isHRLeader = ISNULL(@isHRLeader, 0);
+    SET @reviewer = NULLIF(LTRIM(RTRIM(ISNULL(@reviewer, ''))), '');
 
     SELECT
         n.id,
@@ -505,7 +528,15 @@ BEGIN
     FROM dbo.notifications n WITH (NOLOCK)
     JOIN dbo.jobs j WITH (NOLOCK) ON j.id = n.job_id AND j.is_active = 1
     LEFT JOIN dbo.job_families jf WITH (NOLOCK) ON jf.id = j.job_family_id
-    WHERE @isHRLeader = 1 OR ISNULL(n.status, '') <> 'Submitted to HR'
+    WHERE (@isHRLeader = 1 OR ISNULL(n.status, '') <> 'Submitted to HR')
+      AND (
+        @reviewer IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM dbo.job_reviewers jr WITH (NOLOCK)
+          WHERE jr.job_id = j.id AND jr.reviewer = @reviewer
+        )
+      )
     ORDER BY n.created_at DESC, n.id DESC;
 END
 GO
@@ -517,29 +548,60 @@ GO
    ------------------------------------------------------------------------- */
 CREATE OR ALTER PROCEDURE dbo.sp_UpdateNotificationStatus
     @notification_id INT,
-    @status          BIT         = 0,
-    @action          VARCHAR(20) = 'update'
+    @status          BIT          = 0,
+    @action          VARCHAR(20)  = 'update',
+    @reviewer        NVARCHAR(255) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
 
+    SET @reviewer = NULLIF(LTRIM(RTRIM(ISNULL(@reviewer, ''))), '');
+
     IF LOWER(ISNULL(@action, 'update')) = 'delete'
     BEGIN
-        DELETE FROM dbo.notifications WHERE id = @notification_id;
+        DELETE n
+        FROM dbo.notifications n
+        WHERE n.id = @notification_id
+          AND (
+            @reviewer IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM dbo.job_reviewers jr
+              WHERE jr.job_id = n.job_id AND jr.reviewer = @reviewer
+            )
+          );
         RETURN;
     END
 
     IF LOWER(@action) = 'bulk'
     BEGIN
-        UPDATE dbo.notifications
+        UPDATE n
         SET is_read = ISNULL(@status, 0), updated_at = SYSDATETIME()
-        WHERE is_read <> ISNULL(@status, 0);
+        FROM dbo.notifications n
+        WHERE n.is_read <> ISNULL(@status, 0)
+          AND (
+            @reviewer IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM dbo.job_reviewers jr
+              WHERE jr.job_id = n.job_id AND jr.reviewer = @reviewer
+            )
+          );
         RETURN;
     END
 
-    UPDATE dbo.notifications
+    UPDATE n
     SET is_read = ISNULL(@status, 0), updated_at = SYSDATETIME()
-    WHERE id = @notification_id;
+    FROM dbo.notifications n
+    WHERE n.id = @notification_id
+      AND (
+        @reviewer IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM dbo.job_reviewers jr
+          WHERE jr.job_id = n.job_id AND jr.reviewer = @reviewer
+        )
+      );
 END
 GO
 
@@ -604,11 +666,17 @@ GO
    reads — see the formattedJobs mapping there.
 
    Reviewers is never NULL: the route calls .replace() on it unguarded.
+
+   @reviewer, when set, limits the export to jobs assigned to that functional
+   leader. HR leaders and admins pass NULL and receive every finished job.
    ------------------------------------------------------------------------- */
 CREATE OR ALTER PROCEDURE dbo.sp_GetCompletedJobs
+    @reviewer NVARCHAR(255) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
+
+    SET @reviewer = NULLIF(LTRIM(RTRIM(ISNULL(@reviewer, ''))), '');
 
     SELECT
         j.job_code    AS Job_Code,
@@ -662,6 +730,14 @@ BEGIN
     LEFT JOIN dbo.job_families jf WITH (NOLOCK) ON jf.id = j.job_family_id
     WHERE j.is_active = 1
       AND j.status IN ('Completed', 'Accepted As Is')
+      AND (
+        @reviewer IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM dbo.job_reviewers jr WITH (NOLOCK)
+          WHERE jr.job_id = j.id AND jr.reviewer = @reviewer
+        )
+      )
     ORDER BY j.job_code;
 END
 GO

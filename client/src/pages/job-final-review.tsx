@@ -79,14 +79,17 @@ export default function JobFinalReview() {
     }
   }, []);
 
-  const { data: jobFinalReview, isLoading } = useQuery({
+  const { data: jobFinalReview, isLoading, isError, error } = useQuery({
     queryKey: ["finalReview", jobCode],
     queryFn: async () => {
       if (!jobCode) return [];
       const res = await fetchWithCredentials(
         `/api/job/finalreview?jobCode=${encodeURIComponent(jobCode)}`
       );
-      if (!res.ok) throw new Error("Failed to fetch essential functions");
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || "Failed to fetch essential functions");
+      }
       return await res.json();
     },
     enabled: !!jobCode,
@@ -111,6 +114,24 @@ export default function JobFinalReview() {
   // j.status); an Administrator can reset a completed job, after which this
   // page is no longer the right view for it.
   const status: string | undefined = jobDetails?.status;
+
+  if (isError) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex">
+        <Sidebar />
+        <main className="flex-1 p-8">
+          <p className="text-gray-700 mb-4">
+            {error instanceof Error
+              ? error.message
+              : "You can only access jobs assigned to you."}
+          </p>
+          <Button variant="outline" asChild>
+            <Link href="/jobs">Back to jobs</Link>
+          </Button>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 flex">
